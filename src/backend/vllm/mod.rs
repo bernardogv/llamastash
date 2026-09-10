@@ -414,11 +414,15 @@ impl Backend for VllmBackend {
       // VRAM there, so vLLM's own default is right and we stay out of it.
       return out;
     }
-    let cap = match snapshot.as_ref().filter(|_| sampled) {
+    let (cap, utilization) = match snapshot.as_ref().filter(|_| sampled) {
       Some(s) => {
         let free = crate::launch::admission::effective_free_bytes(s);
-        match kv_cache_cap_bytes(free, weights_bytes) {
-          Some(cap) => cap,
+        let reserve = unified_host_reserve_bytes(s.ram_total_bytes, &s.gpu_backend);
+        match kv_cache_cap_bytes(free, weights_bytes, reserve) {
+          Some(cap) => (
+            cap,
+            startup_utilization(free, weights_bytes, cap, s.ram_total_bytes),
+          ),
           None => {
             out.refusal = Some(format!(
               "not enough memory: {} of weights leaves under {} for the KV \
@@ -427,7 +431,7 @@ impl Backend for VllmBackend {
                kv_cache_memory_bytes to override.",
               human_bytes(weights_bytes),
               human_bytes(MIN_KV_CACHE_BYTES),
-              human_bytes(UNIFIED_HOST_RESERVE_BYTES),
+              human_bytes(reserve),
               human_bytes(free),
             ));
             return out;
@@ -439,7 +443,9 @@ impl Backend for VllmBackend {
           "vllm: no host memory reading yet — capping the KV cache at the default \
            rather than letting the launcher size it against the whole pool"
         );
-        DEFAULT_KV_CACHE_BYTES
+        // No pool total to size a utilization against, so the cap goes alone
+        // and vLLM's startup check is left to its own default.
+        (DEFAULT_KV_CACHE_BYTES, None)
       }
     };
     log::info!("vllm: capping KV cache at {cap} bytes");
@@ -447,6 +453,15 @@ impl Backend for VllmBackend {
       .knobs
       .set_by_name_for(VLLM_BACKEND_ID, "kv-cache-memory-bytes", cap.to_string());
     out.auto_set.insert("kv-cache-memory-bytes".to_string());
+    if let Some(util) = utilization {
+      log::info!("vllm: startup utilization {util} so the byte cap can pass init");
+      params.knobs.set_by_name_for(
+        VLLM_BACKEND_ID,
+        "gpu-memory-utilization",
+        format!("{util:.2}"),
+      );
+      out.auto_set.insert("gpu-memory-utilization".to_string());
+    }
     out
   }
 }
@@ -487,8 +502,74 @@ fn human_bytes(b: u64) -> String {
 /// would only fail after a full weight load.
 const MIN_KV_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Reserve left free for the OS and everything else after weights + cache.
-const UNIFIED_HOST_RESERVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// What the OS itself needs kept free once the engine's own footprint is
+/// counted on its own: kernel, page cache breathing room, a shell.
+const UNIFIED_OS_FLOOR_BYTES: u64 = 2 * GIB;
+
+/// vLLM's footprint beyond weights + cache on a unified host: CUDA context,
+/// workspace, CUDA-graph memory, the API server. Measured on a DGX Spark
+/// (GB10) with vLLM 0.28: 5.4 GiB on a 0.5B and 6.7 GiB on a 30B-A3B, the
+/// spread being graph memory (1.0 → 3.0 GiB). The ceiling, rounded up. Two
+/// models on one box, so a figure to check elsewhere, not a law; the escape
+/// hatch is an explicit `kv_cache_memory_bytes`.
+const VLLM_ENGINE_OVERHEAD_BYTES: u64 = 7 * GIB;
+
+/// Floor on the reserve as a share of the pool, so a large APU keeps more
+/// than the fixed terms alone would leave it. 15% of 121.69 GiB is 18.3 GiB;
+/// on a 32 GiB APU the fixed terms (9.5 GiB) dominate instead.
+const UNIFIED_RESERVE_FRACTION: f64 = 0.15;
+
+/// How far vLLM's own free reading at `init_device` sits under MemAvailable:
+/// the container and the CUDA context are already spent when it samples.
+/// Measured 2.6–2.7 GiB on GB10, rounded up.
+const VLLM_CONTEXT_MARGIN_BYTES: u64 = 3 * GIB;
+
+/// Reserve left free after weights + cache on a unified host.
+///
+/// The old flat 8 GiB was "the OS and everything else", calibrated on a box
+/// where the reserve never actually bound (see [`startup_utilization`]).
+/// Measured where it does bind, the engine spent 5.4–6.7 GiB of it before the
+/// OS saw anything, leaving about 1.3 GiB at ready — under an OOM killer's
+/// line on a 121 GiB machine. So the reserve is now the OS floor plus the
+/// engine's own overhead plus the compute band the admission gate already
+/// prices, with a share of the pool as the floor under all of that.
+fn unified_host_reserve_bytes(ram_total_bytes: u64, gpu_backend: &str) -> u64 {
+  let fixed = UNIFIED_OS_FLOOR_BYTES
+    + VLLM_ENGINE_OVERHEAD_BYTES
+    + crate::launch::headroom::overhead_band_bytes(gpu_backend);
+  let share = (ram_total_bytes as f64 * UNIFIED_RESERVE_FRACTION) as u64;
+  fixed.max(share)
+}
+
+/// The `--gpu-memory-utilization` that lets a byte-capped launch through
+/// vLLM's startup check, or `None` when the pool total is unknown.
+///
+/// vLLM 0.28 compares its free reading against `total × utilization` at
+/// `init_device`, before weights and regardless of `--kv-cache-memory-bytes`,
+/// which it only honours later. So the cap alone launches only on a host that
+/// is ~92% free (the default fraction), and any co-tenant makes vLLM refuse.
+/// Once the cap is set the fraction governs nothing else, so it only has to
+/// clear the check: the real demand (weights + cap + engine overhead), or
+/// what vLLM will see as free if that is less, floored to two decimals.
+fn startup_utilization(
+  free_bytes: u64,
+  weights_bytes: u64,
+  cap_bytes: u64,
+  ram_total_bytes: u64,
+) -> Option<f64> {
+  if ram_total_bytes == 0 {
+    return None;
+  }
+  let demand = weights_bytes
+    .saturating_add(cap_bytes)
+    .saturating_add(VLLM_ENGINE_OVERHEAD_BYTES);
+  let visible_free = free_bytes.saturating_sub(VLLM_CONTEXT_MARGIN_BYTES);
+  let bytes = demand.min(visible_free);
+  let util = (bytes as f64 / ram_total_bytes as f64 * 100.0).floor() / 100.0;
+  Some(util.clamp(0.01, 0.99))
+}
 
 /// The KV cache cap for a unified-memory host. **Always a value.**
 ///
@@ -510,10 +591,10 @@ const UNIFIED_HOST_RESERVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// the gate evaluates, and a launch that should have been refused was admitted
 /// with the host reserve silently abandoned. Whoever decides there is not
 /// enough memory has to be whoever holds the number, which is here.
-fn kv_cache_cap_bytes(free_bytes: u64, weights_bytes: u64) -> Option<u64> {
+fn kv_cache_cap_bytes(free_bytes: u64, weights_bytes: u64, reserve_bytes: u64) -> Option<u64> {
   let headroom = free_bytes
     .saturating_sub(weights_bytes)
-    .saturating_sub(UNIFIED_HOST_RESERVE_BYTES);
+    .saturating_sub(reserve_bytes);
   (headroom >= MIN_KV_CACHE_BYTES).then(|| headroom.min(DEFAULT_KV_CACHE_BYTES))
 }
 
@@ -924,21 +1005,83 @@ mod tests {
   #[test]
   fn kv_cap_leaves_the_host_a_reserve_and_is_never_absent() {
     const GB: u64 = 1024 * 1024 * 1024;
+    let reserve = 8 * GB;
     // Plenty free: the default budget applies, not "everything that fits".
-    assert_eq!(kv_cache_cap_bytes(113 * GB, GB), Some(8 * GB));
+    assert_eq!(kv_cache_cap_bytes(113 * GB, GB, reserve), Some(8 * GB));
     // Tight: the cap shrinks to what is left after weights + reserve.
-    assert_eq!(kv_cache_cap_bytes(20 * GB, 8 * GB), Some(4 * GB));
+    assert_eq!(kv_cache_cap_bytes(20 * GB, 8 * GB, reserve), Some(4 * GB));
     // Too tight to serve a useful context: refuse. Flooring instead used to
     // shrink the demand the admission gate evaluates, so the gate could not
     // fire and the launch went ahead with the host reserve abandoned.
-    assert_eq!(kv_cache_cap_bytes(10 * GB, 8 * GB), None);
-    assert_eq!(kv_cache_cap_bytes(4 * GB, 8 * GB), None);
-    assert_eq!(kv_cache_cap_bytes(0, 0), None);
+    assert_eq!(kv_cache_cap_bytes(10 * GB, 8 * GB, reserve), None);
+    assert_eq!(kv_cache_cap_bytes(4 * GB, 8 * GB, reserve), None);
+    assert_eq!(kv_cache_cap_bytes(0, 0, reserve), None);
     // The exact boundary is admitted, not refused.
     assert_eq!(
-      kv_cache_cap_bytes(8 * GB + MIN_KV_CACHE_BYTES, 0),
+      kv_cache_cap_bytes(8 * GB + MIN_KV_CACHE_BYTES, 0, reserve),
       Some(MIN_KV_CACHE_BYTES)
     );
+  }
+
+  /// The reserve covers the engine's own overhead, which the flat 8 GiB did
+  /// not: measured on GB10 it left ~1.3 GiB at ready in the binding case.
+  #[test]
+  fn the_reserve_is_the_fixed_terms_or_a_share_of_the_pool_whichever_is_more() {
+    let nvidia = crate::daemon::host_metrics::HostMetricsSnapshot::BACKEND_NVIDIA;
+    let fixed = 2 * GIB + 7 * GIB + 512 * 1024 * 1024;
+    // A 32 GiB APU: 15% is 4.8 GiB, so the fixed terms hold.
+    assert_eq!(unified_host_reserve_bytes(32 * GIB, nvidia), fixed);
+    // A DGX Spark: 15% of 121.69 GiB is 18.25 GiB and dominates.
+    let spark_total = 130_657_042_432;
+    let reserve = unified_host_reserve_bytes(spark_total, nvidia);
+    assert_eq!(reserve, (spark_total as f64 * 0.15) as u64);
+    assert!(reserve > fixed);
+    // Unknown backend takes the wider band the gate uses for it.
+    let unknown = crate::daemon::host_metrics::HostMetricsSnapshot::BACKEND_UNKNOWN;
+    assert_eq!(
+      unified_host_reserve_bytes(0, unknown),
+      2 * GIB + 7 * GIB + GIB
+    );
+  }
+
+  /// vLLM 0.28 refuses at init when `total × utilization` exceeds *its* free
+  /// reading, which runs ~2.7 GiB under MemAvailable. Measured on GB10 beside
+  /// a 52 GiB-available tenant: the cap alone was refused against the 0.92
+  /// default; this fraction has to clear the number vLLM actually tests.
+  #[test]
+  fn startup_utilization_clears_the_init_check_against_what_vllm_sees() {
+    let spark_total: u64 = 130_657_042_432;
+    let free = 52 * GIB;
+    let weights = 998_244_352; // 0.93 GiB
+    let cap = 8 * GIB;
+    let util = startup_utilization(free, weights, cap, spark_total).expect("sampled");
+    // The real demand: 0.93 + 8 + 7 = 15.93 GiB of 121.69 → 0.13.
+    assert_eq!(util, 0.13);
+    let requested = (spark_total as f64 * util) as u64;
+    assert!(
+      requested >= weights + cap,
+      "must at least cover weights + cap"
+    );
+    // vLLM's own `init_snapshot.free_memory` in that run: 49.84 GiB.
+    assert!(
+      requested <= 53_515_000_000,
+      "must sit under the free vLLM saw"
+    );
+
+    // Tight host: the demand would overshoot what vLLM sees, so the fraction
+    // is sized to the visible free instead. Free 32.4, weights 20.1, cap 4.29
+    // (the measured binding case): 31.4 GiB of demand against 29.4 visible.
+    let tight = startup_utilization(34_789_580_800, 21_583_783_921, 4_609_873_935, spark_total)
+      .expect("sampled");
+    // vLLM saw 29.83 GiB free in that run; without the context margin the
+    // fraction rounds to 0.25 and asks for 30.4 GiB, which vLLM refuses.
+    assert!((spark_total as f64 * tight) as u64 <= 32_029_000_000);
+    assert!(tight >= 0.20, "still a real fraction, not the clamp floor");
+
+    // No pool total (unsampled): nothing to size against.
+    assert_eq!(startup_utilization(free, weights, cap, 0), None);
+    // Nothing visible free: the clamp floor, never zero.
+    assert_eq!(startup_utilization(GIB, 0, 0, spark_total), Some(0.01));
   }
 
   #[test]
